@@ -8,9 +8,26 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+
+
+def _unwrap(annotation: Any) -> Any:
+    while get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    return annotation
+
+
+def _expects_tuple(annotation: Any) -> bool:
+    annotation = _unwrap(annotation)
+    origin = get_origin(annotation)
+    if origin in (tuple,):
+        return True
+    if origin in (Union, UnionType):
+        return any(_expects_tuple(arg) for arg in get_args(annotation) if arg is not type(None))
+    return False
 
 
 class Record(BaseModel):
@@ -27,6 +44,10 @@ class Record(BaseModel):
             for field in ("stream", "undispatched"):
                 if field in value and field in cls.model_fields and type(value[field]) is not bool:
                     raise ValueError("invalid_literal")
+            # Strict mode keeps tuple fields as tuples. JSON arrays are lists.
+            for name, field in cls.model_fields.items():
+                if name in value and isinstance(value[name], list) and _expects_tuple(field.annotation):
+                    value[name] = tuple(value[name])
         return value
 
 

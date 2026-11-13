@@ -44,6 +44,8 @@ class ChatCompletionRequest(BaseModel):
         if isinstance(value, dict):
             if "schema_version" in value or ("stream" in value and value["stream"] is not False) or ("n" in value and (type(value["n"]) is not int or value["n"] != 1)):
                 raise ValueError("unsupported_request")
+            if isinstance(value.get("messages"), list):
+                value["messages"] = tuple(value["messages"])
             if len(canonical_bytes(value)) > 65536:
                 raise ValueError("request_too_large")
         return value

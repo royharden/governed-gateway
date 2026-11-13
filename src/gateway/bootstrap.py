@@ -93,6 +93,99 @@ def _database_path(root: Path, filename: str, *, existing: bool) -> Path:
     return path
 
 
+_IDENTITY_FILE = "simulation-identity.json"
+_IDENTITY_KEYS = {"schema_version", "replay_key_hex", "key_digest_secret_hex",
+                  "client_token_hex", "signer_seed_hex"}
+
+
+@dataclass(frozen=True)
+class SimulationIdentity:
+    """Process-restart seal for one local simulation authority.
+
+    Bytes stay in the nonsynced runtime root. They are not provider credentials,
+    are not printed, and do not authorize a different authority or a reset.
+    """
+    replay_key: bytes
+    key_digest_secret: bytes
+    client_token: str
+    signer_seed: bytes
+
+
+def _hex_bytes(value: object, size: int) -> bytes:
+    _require(type(value) is str and len(value) == size * 2
+             and all(c in "0123456789abcdef" for c in value), ErrorCode.INVALID_EVIDENCE)
+    return bytes.fromhex(value)
+
+
+def _read_simulation_identity(path: Path) -> SimulationIdentity:
+    info = path.lstat()
+    _require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+             and not (getattr(info, "st_file_attributes", 0) & 0x400)
+             and 0 < info.st_size <= 4096, ErrorCode.INVALID_EVIDENCE)
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            _require(key not in result, ErrorCode.INVALID_EVIDENCE)
+            result[key] = value
+        return result
+
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique,
+                     parse_constant=lambda _: _require(False, ErrorCode.INVALID_EVIDENCE))
+    _require(type(raw) is dict and set(raw) == _IDENTITY_KEYS and raw["schema_version"] == 1,
+             ErrorCode.INVALID_EVIDENCE)
+    token = raw["client_token_hex"]
+    _require(type(token) is str and len(token) == 64
+             and all(c in "0123456789abcdef" for c in token), ErrorCode.INVALID_EVIDENCE)
+    return SimulationIdentity(_hex_bytes(raw["replay_key_hex"], 32),
+                              _hex_bytes(raw["key_digest_secret_hex"], 32),
+                              token, _hex_bytes(raw["signer_seed_hex"], 32))
+
+
+def resolve_simulation_identity(root: Path, *, initialize: bool) -> SimulationIdentity:
+    """Load the runtime's simulation seal, or create it once for an absent store pair."""
+    root = require_local_runtime_root(root)
+    path = _database_path(root, _IDENTITY_FILE, existing=False)
+    if path.exists():
+        return _read_simulation_identity(path)
+    _require(not (root / "policy.sqlite3").exists() and not (root / "accounting.sqlite3").exists(),
+             ErrorCode.STORE_UNAVAILABLE)
+    _require(initialize is True, ErrorCode.STORE_UNAVAILABLE)
+    identity = SimulationIdentity(os.urandom(32), os.urandom(32),
+                                  hashlib.sha256(os.urandom(32)).hexdigest(), os.urandom(32))
+    body = canonical_bytes({
+        "schema_version": 1,
+        "replay_key_hex": identity.replay_key.hex(),
+        "key_digest_secret_hex": identity.key_digest_secret.hex(),
+        "client_token_hex": identity.client_token,
+        "signer_seed_hex": identity.signer_seed.hex(),
+    })
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, body)
+    finally:
+        os.close(fd)
+    return _read_simulation_identity(path)
+
+
+def assert_authority_lifetime(created: datetime, deadline: datetime, now: datetime) -> None:
+    """Refuse a closed or not-yet-open authority. No silent renewal."""
+    _require(_utc(created) <= _utc(now) < _utc(deadline), ErrorCode.STALE_EVIDENCE)
+
+
+def read_durable_bootstrap_fact(runtime_root: Path, authority_id: str) -> dict[str, str]:
+    """Read the fact committed in policy.sqlite3, not an in-memory echo of the writer."""
+    path = _database_path(require_local_runtime_root(runtime_root), "policy.sqlite3", existing=True)
+    with _policy_connection(path) as connection:
+        row = connection.execute(
+            "SELECT authority_id, config_sha256 FROM runtime_bootstrap WHERE authority_id=?",
+            (authority_id,),
+        ).fetchone()
+    _require(row is not None and row[0] == authority_id and type(row[1]) is str and len(row[1]) == 64,
+             ErrorCode.STORE_UNAVAILABLE)
+    return {"stage": "durable-fact", "authority_id": row[0], "config_sha256": row[1]}
+
+
 @contextmanager
 def _policy_connection(path: Path):
     """Root-owned initialization/high-water only; never producer evidence queries."""
@@ -1107,15 +1200,8 @@ def _config_shape(value, keys: set[str]) -> None:
     _require(type(value) is dict and set(value) == keys, ErrorCode.INVALID_EVIDENCE)
 
 
-def _load_demo_configuration(path: Path):
-    """One bounded nonsecret simulation recipe, not a general config platform.
-
-    Identities are computed from actual declared content and frozen development
-    source. This prepares configuration, never evaluation/pass/approval evidence.
-    """
-    from .evaluation.dataset import load_development
-    from .shared.s3.callledger.models import canonical_digest
-    from .shared.s3.callledger.pricing import PricePolicy, PriceProvenance
+def _read_simulation_raw(path: Path) -> dict:
+    """Closed nonsecret recipe bytes. No store, seal, or provider access."""
     _require(path.is_absolute() and not str(path).startswith(("\\\\", "//")),
              ErrorCode.UNSAFE_RUNTIME_PATH)
     require_local_runtime_root(path.parent)
@@ -1141,6 +1227,32 @@ def _load_demo_configuration(path: Path):
         "prices", "bootstrap_seed", "serving_max_attempts", "acquisition_max_attempts", "plans",
         "evaluation_authorization_maxima_usd",
         "clock_max_drift_microseconds", "clock_max_startup_advance_seconds", "original", "boundary"})
+    return raw
+
+
+def _load_configuration_header(path: Path) -> dict:
+    """Lifetime and runtime root only, before any seal or database is created."""
+    raw = _read_simulation_raw(path)
+    created, deadline = _read_stamp(raw["created_utc"]), _read_stamp(raw["deadline_utc"])
+    return {"created": created, "deadline": deadline, "runtime_root": raw["runtime_root"],
+            "authority_id": raw["authority_id"]}
+
+
+def _load_demo_configuration(path: Path, *, identity: SimulationIdentity):
+    """One bounded nonsecret simulation recipe, not a general config platform.
+
+    Identities are computed from actual declared content and frozen development
+    source. This prepares configuration, never evaluation/pass/approval evidence.
+    """
+    from .evaluation.dataset import load_development
+    from .shared.s3.callledger.models import canonical_digest
+    from .shared.s3.callledger.pricing import PricePolicy, PriceProvenance
+    raw = _read_simulation_raw(path)
+    _config_shape(raw, {"schema_version", "mode", "runtime_root", "authority_id", "created_utc",
+        "deadline_utc", "cap_usd", "max_outbound_attempts", "caller_id", "development_directory",
+        "prices", "bootstrap_seed", "serving_max_attempts", "acquisition_max_attempts", "plans",
+        "evaluation_authorization_maxima_usd",
+        "clock_max_drift_microseconds", "clock_max_startup_advance_seconds", "original", "boundary"})
     _require(type(raw["schema_version"]) is int and raw["schema_version"] == 1
              and raw["mode"] == "simulation" and raw["development_directory"] == "fixtures/tasks/dev")
     _require(type(raw["serving_max_attempts"]) is int and raw["serving_max_attempts"] == 2
@@ -1159,6 +1271,7 @@ def _load_demo_configuration(path: Path):
     threshold = raw["plans"]["baseline"]["boundary_output_tokens_gt"]
     _require(type(threshold) is int and 1 <= threshold < 1024)
     created, deadline = _read_stamp(raw["created_utc"]), _read_stamp(raw["deadline_utc"])
+    assert_authority_lifetime(created, deadline, datetime.now(timezone.utc))
     product = Path(__file__).resolve(strict=True).parents[2]
     manifest, tasks = load_development(product / raw["development_directory"])
     _require(all(task.route_alias == "default" and task.max_completion_tokens <= threshold for task in tasks))
@@ -1238,10 +1351,10 @@ def _load_demo_configuration(path: Path):
         max_outbound_attempts=raw["max_outbound_attempts"], price_snapshot=snapshot,
         records=tuple(records), evaluation_specs=(spec,), migration_path=product / "migrations/001_governance.sql",
         migration_sha256=hashlib.sha256((product / "migrations/001_governance.sql").read_bytes()).hexdigest(),
-        # Generated only when the explicit future CLI is invoked. No secret file
-        # reads, provider keys, printed bearer token, or existing-store rotation.
-        replay_key=os.urandom(32), key_digest_secret=os.urandom(32),
-        clients=((hashlib.sha256(os.urandom(32)).hexdigest(), caller),),
+        # The nonsynced runtime seal is created once. A different seal fails closed.
+        # No provider key is read and these bytes are not printed.
+        replay_key=identity.replay_key, key_digest_secret=identity.key_digest_secret,
+        clients=((identity.client_token, caller),),
         max_clock_drift=timedelta(microseconds=raw["clock_max_drift_microseconds"]),
         max_clock_startup_advance=timedelta(seconds=raw["clock_max_startup_advance_seconds"]))
     maxima = tuple((digest(bundle), Decimal(raw["evaluation_authorization_maxima_usd"][name]))
@@ -1254,32 +1367,39 @@ def _load_demo_configuration(path: Path):
     return runtime_spec, plans, raw["original"], raw["boundary"], caller
 
 
+def _simulation_signer(identity: SimulationIdentity, spec: MockRuntimeSpec) -> SimulationSigner:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return SimulationSigner(Ed25519PrivateKey.from_private_bytes(identity.signer_seed),
+                            allowed_evidence=tuple(record.evidence for record in spec.records))
+
+
 def main(argv=None) -> int:
-    """Explicit source entrypoint: python -m gateway.bootstrap --config PATH --initialize."""
+    """Initialize or reopen one keyless simulation and print its durable bootstrap fact.
+
+    python -m gateway.bootstrap --config PATH --initialize
+
+    The same command on a second process reads policy.sqlite3. It does not renew an
+    expired authority, replace the store, or run the one-shot mutating demo.
+    """
     import argparse
     import sys
-    from .cli.demo import main as demo_main
-    parser = argparse.ArgumentParser(description="Explicit no-key simulation; source/runtime acceptance unverified")
+    parser = argparse.ArgumentParser(description="Explicit no-key simulation; durable local bootstrap fact")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--initialize", action="store_true")
     args = parser.parse_args(argv)
     context = None
     try:
-        spec, plans, original, boundary, caller = _load_demo_configuration(args.config)
-        context = build_mock_context(spec, initialize=args.initialize)
-
-        def request(value) -> GatewayRequest:
-            body = ChatCompletionInput.model_validate_json(canonical_bytes(value["body"]))
-            return GatewayRequest(authority_id=caller.authority_id, caller_id=caller.caller_id,
-                idempotency_key=value["idempotency_key"], route_alias=body.model, messages=body.messages,
-                max_completion_tokens=body.max_completion_tokens,
-                request_sha256=request_digest(route_alias=body.model, messages=body.messages,
-                                               max_completion_tokens=body.max_completion_tokens),
-                deadline_utc=min(context.clock() + timedelta(seconds=60), spec.deadline_utc))
-
-        services = build_demo_services(context, plans=plans, original_request=request(original),
-                                        boundary_request=request(boundary))
-        return demo_main([], services=services)
+        probe = _load_configuration_header(args.config)
+        assert_authority_lifetime(probe["created"], probe["deadline"], datetime.now(timezone.utc))
+        root = require_local_runtime_root(Path(probe["runtime_root"]))
+        identity = resolve_simulation_identity(root, initialize=args.initialize)
+        spec, _plans, _original, _boundary, _caller = _load_demo_configuration(
+            args.config, identity=identity)
+        context = build_mock_context(spec, initialize=args.initialize,
+                                     signer=_simulation_signer(identity, spec))
+        fact = read_durable_bootstrap_fact(spec.runtime_root, spec.authority_id)
+        sys.stdout.write(canonical_bytes(fact).decode("utf-8") + "\n")
+        return 0
     except GatewayError as error:
         sys.stderr.write(canonical_bytes({"error": error.code.value}).decode("utf-8") + "\n")
         return 2
