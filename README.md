@@ -2,7 +2,7 @@
 
 A local, narrow chat gateway source project for finite-budget accounting and evaluated policy changes. Current scope uses two provider-shaped deterministic mocks, a durable S3 ledger closure, a policy journal, encrypted replay, and advisory shadow routing.
 
-**Source construction only; runtime unverified.** No dependency installation, application execution, tests, build, database operation, signing, or provider call was performed during this delivery. Owned components and the final bootstrap candidate passed bounded nonauthoring static child reviews. There are no measured runtime safety, quality, cost, or latency results. External mode is disabled and real provider transports are not implemented in this scope.
+**Locally tested; no provider calls.** Dependencies are locked in `uv.lock`. On 2026-11-28 `pytest` ran 349 passed, 17 failed and 32 skipped: 16 failures are filesystem-boundary checks and 1 is a CLI journey check on a Windows/OneDrive checkout. The keyless bootstrap fact now survives a process restart (`tests/test_durable_restart.py`). Docker-based tests were not run. There are no measured runtime safety, quality, cost or latency results. External mode is disabled and real provider transports are not implemented in this scope.
 
 ## Constructed source
 
